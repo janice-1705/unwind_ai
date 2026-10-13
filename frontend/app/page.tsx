@@ -3,50 +3,71 @@ import CodeEditor from "../components/CodeEditor";
 import { useState } from "react";
 
 export default function Home() {
+  const [chatInput, setChatInput] = useState("");
+  const [messages, setMessages] = useState([
+    { role: "ai", text: "Hello! Paste your code or describe what you're working on. I'll use Socratic hints to guide you without giving away direct answers." }
+  ]);
+  const [isTyping, setIsTyping] = useState(false);
   const [language, setLanguage] = useState("python");
   const [code, setCode] = useState("# Paste your code here to begin\nprint('Hello, Unwind AI!')");
   const [output, setOutput] = useState("Terminal output will appear here...");
   const [isExecuting, setIsExecuting] = useState(false);
 
-  // Function to execute code using the free Piston API
+  // Function to execute code via FastAPI backend
   const runCode = async () => {
     setIsExecuting(true);
     setOutput("Executing...");
-    
-    // Map our language selection to Piston's runtime versions
-    const languageVersions: Record<string, string> = {
-      python: "3.10.0",
-      c: "10.2.0",
-      cpp: "10.2.0",
-      java: "15.0.2"
-    };
 
     try {
-      const response = await fetch("https://emkc.org/api/v2/piston/execute", {
+      const response = await fetch("http://127.0.0.1:8000/api/execute", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           language: language,
-          version: languageVersions[language],
-          files: [{ content: code }],
+          code: code,
         }),
       });
 
       const data = await response.json();
+      setOutput(data.output || "Execution failed.");
       
-      if (data.run && data.run.output) {
-        setOutput(data.run.output);
-      } else if (data.compile && data.compile.output) {
-        setOutput(data.compile.output); // Show compilation errors for C/C++/Java
-      } else {
-        setOutput(data.message || "Execution failed.");
-      }
     } catch (error) {
-      setOutput("Error connecting to execution engine.");
+      setOutput("Error connecting to backend execution engine. Is FastAPI running?");
     } finally {
       setIsExecuting(false);
     }
   };
+
+  const handleAsk = async () => {
+  if (!chatInput.trim()) return;
+
+  // Add user message to UI immediately
+  const userMsg = { role: "user", text: chatInput };
+  setMessages(prev => [...prev, userMsg]);
+  setChatInput("");
+  setIsTyping(true);
+
+  try {
+    const response = await fetch("http://127.0.0.1:8000/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        thread_id: "session-1",
+        prompt: userMsg.text,
+        code_context: code, // Grabs the active code from Monaco
+      }),
+    });
+
+    const data = await response.json();
+    
+    // Add AI response to UI
+    setMessages(prev => [...prev, { role: "ai", text: data.response_text }]);
+  } catch (error) {
+    setMessages(prev => [...prev, { role: "ai", text: "Sorry, I couldn't connect to the backend." }]);
+  } finally {
+    setIsTyping(false);
+  }
+};
 
   return (
     <main className="flex h-screen w-screen bg-slate-950 text-slate-100 overflow-hidden">
@@ -103,11 +124,20 @@ export default function Home() {
         
         {/* Chat History Area */}
         <div className="flex-1 p-4 overflow-y-auto space-y-4">
-          <div className="bg-slate-900 p-3 rounded-lg border border-slate-800 max-w-[85%]">
-            <p className="text-sm text-slate-300">
-              Hello! Paste your code or describe what you're working on. I'll use Socratic hints to guide you without giving away direct answers[cite: 4].
-            </p>
-          </div>
+          {messages.map((msg, index) => (
+            <div key={index} className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}>
+              <div className={`p-3 rounded-lg border max-w-[85%] text-sm ${
+                msg.role === "user" 
+                  ? "bg-indigo-600/20 border-indigo-500/30 text-indigo-100" 
+                  : "bg-slate-900 border-slate-800 text-slate-300"
+              }`}>
+                {msg.text}
+              </div>
+            </div>
+          ))}
+          {isTyping && (
+            <div className="text-xs text-slate-500 italic">Unwind AI is thinking...</div>
+          )}
         </div>
 
         {/* Input Bar */}
@@ -115,10 +145,17 @@ export default function Home() {
           <div className="flex gap-2">
             <input 
               type="text" 
+              value={chatInput}
+              onChange={(e) => setChatInput(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && handleAsk()}
               placeholder="Ask a question or describe your issue..." 
               className="flex-1 bg-slate-950 border border-slate-700 rounded-md px-3 py-2 text-sm focus:outline-none focus:border-indigo-500 text-slate-100"
             />
-            <button className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-md text-sm font-medium transition">
+            <button 
+              onClick={handleAsk}
+              disabled={isTyping}
+              className="bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-800 text-white px-4 py-2 rounded-md text-sm font-medium transition"
+            >
               Ask
             </button>
           </div>
