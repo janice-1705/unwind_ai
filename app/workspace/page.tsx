@@ -8,15 +8,20 @@ import {
   Code2,
   Eye,
   Lightbulb,
+  Loader2,
   LogOut,
+  Play,
   Send,
   Settings,
   Sparkles,
+  Square,
   UserCircle,
 } from 'lucide-react';
+import { runCode, stopRun, type RunnerStatus } from '../../lib/pythonRunner';
 
 type RequestMode = 'hint' | 'reveal_solution' | 'explain';
 type PanelTab = 'hint' | 'explain';
+type RunOutcome = 'idle' | 'ok' | 'error' | 'timedOut' | 'stopped';
 
 type EditorInstance = Parameters<OnMount>[0];
 type MonacoInstance = Parameters<OnMount>[1];
@@ -38,7 +43,9 @@ const SOLUTION_UNLOCK_ROUND = 3;
 const DEFAULT_CODE = `# Write your Python code here
 def solution(items):
     for i in range(len(items)):
-        print(items[i+1]) # Potential out-of-bounds error`;
+        print(items[i+1]) # Potential out-of-bounds error
+
+solution([10, 20])`;
 
 function formatBadgeLabel(item: HintResponse): string {
   switch (item.hint_type) {
@@ -59,9 +66,12 @@ export default function Workspace() {
   // Generated client-side in useEffect to avoid Next.js hydration mismatches
   const [sessionId, setSessionId] = useState<string>('');
 
-  // Editor & Console states
+  // Editor & Pyodide Runner states
   const [code, setCode] = useState<string>(DEFAULT_CODE);
+  const [stdin, setStdin] = useState<string>('');
   const [errorOutput, setErrorOutput] = useState<string>('');
+  const [runnerStatus, setRunnerStatus] = useState<RunnerStatus | null>(null);
+  const [runOutcome, setRunOutcome] = useState<RunOutcome>('idle');
 
   // Single-box Think-First Gate states
   const [panelTab, setPanelTab] = useState<PanelTab>('hint');
@@ -76,14 +86,28 @@ export default function Workspace() {
   const [loadingMode, setLoadingMode] = useState<RequestMode | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Monaco refs for line decorations (Step 4 annotations)
+  // Refs for Monaco decorations, thread autoscroll, and safe unmount cleanup
   const editorRef = useRef<EditorInstance | null>(null);
   const monacoRef = useRef<MonacoInstance | null>(null);
   const decorationsRef = useRef<ReturnType<EditorInstance['createDecorationsCollection']> | null>(null);
   const threadEndRef = useRef<HTMLDivElement | null>(null);
+  const isRunningRef = useRef<boolean>(false);
 
   useEffect(() => {
     setSessionId(`ws-${crypto.randomUUID()}`);
+  }, []);
+
+  useEffect(() => {
+    isRunningRef.current = runnerStatus !== null;
+  }, [runnerStatus]);
+
+  useEffect(() => {
+    return () => {
+      // Only kill the worker on unmount if code is actively executing (preserves warm cache otherwise)
+      if (isRunningRef.current) {
+        stopRun();
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -118,6 +142,50 @@ export default function Workspace() {
 
     collection.set(decorations);
     editor.revealLineInCenter(lines[0]);
+  };
+
+  const handleRunCode = async () => {
+    if (!code.trim()) {
+      setErrorOutput('Add some Python code in the editor before running.');
+      setRunOutcome('error');
+      return;
+    }
+
+    setErrorOutput('');
+    setRunOutcome('idle');
+    setRunnerStatus('loading');
+
+    try {
+      const result = await runCode(code, 'python', stdin, {
+        onStatus: (status) => setRunnerStatus(status),
+      });
+
+      const combined = [result.stdout, result.stderr]
+        .filter((part) => part.trim().length > 0)
+        .join('\n\n');
+
+      setErrorOutput(combined);
+
+      if (result.timedOut) {
+        setRunOutcome('timedOut');
+      } else if (result.stopped) {
+        setRunOutcome('stopped');
+      } else if (result.exitCode === 0) {
+        setRunOutcome('ok');
+      } else {
+        setRunOutcome('error');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to run Python code.';
+      setErrorOutput(msg);
+      setRunOutcome('error');
+    } finally {
+      setRunnerStatus(null);
+    }
+  };
+
+  const handleStopCode = () => {
+    stopRun();
   };
 
   const callTutorApi = async (mode: RequestMode) => {
@@ -189,6 +257,10 @@ export default function Workspace() {
 
   const handleSolved = async () => {
     setError(null);
+    if (isRunningRef.current) {
+      stopRun();
+    }
+
     try {
       if (sessionId) {
         await fetch(`${API_BASE}/session/${encodeURIComponent(sessionId)}`, {
@@ -204,14 +276,48 @@ export default function Workspace() {
     setSolutionUnlocked(false);
     setUserPrompt('');
     setErrorOutput('');
+    setStdin('');
+    setRunOutcome('idle');
     applyLineHighlights([]);
     setSessionId(`ws-${crypto.randomUUID()}`);
   };
 
   const isBusy = loadingMode !== null;
+  const isRunning = runnerStatus !== null;
   const headerBadgeText = solutionUnlocked
     ? `Hint: ${roundNumber}/${SOLUTION_UNLOCK_ROUND} · Unlocked`
     : `Hint: ${roundNumber}/${SOLUTION_UNLOCK_ROUND}`;
+
+  const runBadge = (() => {
+    if (runnerStatus === 'loading') {
+      return { text: 'Loading Python...', className: 'bg-slate-300 text-slate-700' };
+    }
+    if (runnerStatus === 'running') {
+      return { text: 'Running...', className: 'bg-sky-100 text-sky-800' };
+    }
+    switch (runOutcome) {
+      case 'ok':
+        return {
+          text: errorOutput ? 'Exit 0' : 'Exit 0 · No output',
+          className: 'bg-emerald-100 text-emerald-800',
+        };
+      case 'error':
+        return { text: 'Exit 1', className: 'bg-red-100 text-red-700' };
+      case 'timedOut':
+        return { text: 'Timed out', className: 'bg-amber-100 text-amber-800' };
+      case 'stopped':
+        return { text: 'Stopped', className: 'bg-amber-100 text-amber-800' };
+      default:
+        return null;
+    }
+  })();
+
+  const outputBorderClass =
+    runOutcome === 'error' || runOutcome === 'timedOut'
+      ? 'border-red-400/70 focus:border-red-500'
+      : runOutcome === 'ok'
+        ? 'border-emerald-500/60 focus:border-[#7BB899]'
+        : 'border-slate-300 focus:border-[#7BB899]';
 
   return (
     <div className="flex flex-col h-screen w-full bg-[#F4EAE0] p-4 font-sans overflow-hidden">
@@ -257,7 +363,42 @@ export default function Workspace() {
         <div className="flex flex-col flex-1 gap-4 min-w-0">
           {/* Monaco Editor Container */}
           <div className="flex-1 bg-white rounded-3xl overflow-hidden shadow-sm flex flex-col p-4 relative min-h-0">
-            <div className="flex-1 rounded-xl overflow-hidden relative">
+            <div className="flex items-center justify-between pb-3 mb-2 border-b border-slate-100">
+              <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
+                Python (Pyodide)
+              </span>
+
+              <div className="flex items-center gap-2">
+                {isRunning && (
+                  <span className="text-xs text-slate-500 flex items-center gap-1.5 mr-1">
+                    <Loader2 size={13} className="animate-spin" />
+                    {runnerStatus === 'loading' ? 'Loading Python...' : 'Running...'}
+                  </span>
+                )}
+
+                {isRunning ? (
+                  <button
+                    type="button"
+                    onClick={handleStopCode}
+                    className="px-4 py-1.5 bg-red-500 hover:bg-red-600 text-white text-xs font-semibold rounded-full transition-colors flex items-center gap-1.5"
+                  >
+                    <Square size={12} fill="currentColor" />
+                    Stop
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleRunCode}
+                    className="px-4 py-1.5 bg-[#7BB899] hover:bg-[#6BA888] text-[#102231] text-xs font-semibold rounded-full transition-colors flex items-center gap-1.5"
+                  >
+                    <Play size={13} fill="currentColor" />
+                    Run
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex-1 rounded-xl overflow-hidden relative min-h-0">
               <Editor
                 height="100%"
                 defaultLanguage="python"
@@ -268,29 +409,52 @@ export default function Workspace() {
                 options={{
                   minimap: { enabled: false },
                   fontSize: 14,
-                  padding: { top: 16 },
+                  padding: { top: 12 },
                   scrollBeyondLastLine: false,
                 }}
               />
             </div>
           </div>
 
-          {/* Output / Console Container (temporary paste box until Pyodide runs in-browser) */}
-          <div className="h-44 bg-[#CFD5DC] rounded-3xl shadow-sm p-5 flex flex-col gap-2">
-            <div className="flex items-center justify-between">
-              <span className="text-slate-700 font-semibold text-sm">
-                Console Output
-              </span>
+          {/* Output / Console + Optional stdin */}
+          <div className="h-48 bg-[#CFD5DC] rounded-3xl shadow-sm p-4 flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2 px-1">
+              <div className="flex items-center gap-2">
+                <span className="text-slate-700 font-semibold text-sm">
+                  Console Output
+                </span>
+                {runBadge && (
+                  <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${runBadge.className}`}>
+                    {runBadge.text}
+                  </span>
+                )}
+              </div>
               <span className="text-[11px] text-slate-500">
-                Paste traceback or wrong output (optional · live Run coming next)
+                Auto-sent to Unwind Tutor (editable)
               </span>
             </div>
-            <textarea
-              value={errorOutput}
-              onChange={(e) => setErrorOutput(e.target.value)}
-              placeholder="e.g., IndexError: list index out of range"
-              className="flex-1 font-mono text-xs text-slate-700 bg-slate-200/70 p-3 rounded-xl border border-slate-300 focus:outline-none focus:border-[#7BB899] resize-none"
-            />
+
+            <div className="flex flex-1 gap-3 min-h-0">
+              <textarea
+                value={errorOutput}
+                onChange={(e) => setErrorOutput(e.target.value)}
+                placeholder="Click Run to execute Python, or paste a traceback/output here."
+                className={`flex-1 font-mono text-xs text-slate-800 bg-slate-200/70 p-3 rounded-xl border focus:outline-none resize-none ${outputBorderClass}`}
+              />
+
+              <div className="w-44 lg:w-52 flex flex-col gap-1 min-h-0">
+                <label htmlFor="unwind-stdin" className="text-[11px] font-medium text-slate-600 px-1">
+                  Input (stdin, optional)
+                </label>
+                <textarea
+                  id="unwind-stdin"
+                  value={stdin}
+                  onChange={(e) => setStdin(e.target.value)}
+                  placeholder="One line per input()"
+                  className="flex-1 font-mono text-xs text-slate-700 bg-slate-200/70 p-2.5 rounded-xl border border-slate-300 focus:outline-none focus:border-[#7BB899] resize-none"
+                />
+              </div>
+            </div>
           </div>
         </div>
 
@@ -334,7 +498,7 @@ export default function Workspace() {
             {history.length === 0 && (
               <div className="p-4 bg-[#23384A]/60 border border-slate-700/60 rounded-2xl text-xs text-slate-300 leading-relaxed">
                 {panelTab === 'hint'
-                  ? 'Tell Unwind AI what went wrong below. Round 1 starts with a tailored question, Round 2 highlights likely lines, Round 3 gives pseudo-code—and unlocks the solution if you still want it.'
+                  ? 'Run your code, then tell Unwind AI what went wrong below. Round 1 starts with a tailored question, Round 2 highlights likely lines, Round 3 gives pseudo-code—and unlocks the solution if you still want it.'
                   : 'No error? Ask how your code works or what you could improve without advancing your hint count.'}
               </div>
             )}
