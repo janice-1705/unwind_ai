@@ -1,4 +1,5 @@
 import os
+import time
 from typing import Dict, List
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
@@ -47,9 +48,10 @@ FAST_MODELS = [
     "gemini-3.8-flash",
 ]
 SOLUTION_MODELS = [
-    "gemini-3.8-flash",
-    "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
 ]
 
 EXPLAIN_FALLBACK_MESSAGE = (
@@ -127,8 +129,9 @@ def _call_gemini(
     system_instruction: str,
     models_to_try: List[str],
 ) -> GeminiHintOutput:
-    """Calls Gemini with overload/rate-limit fallback and validates JSON via Pydantic."""
+    """Calls Gemini with overload/rate-limit fallback, timing logs, and Pydantic validation."""
     for model_name in models_to_try:
+        start = time.perf_counter()
         try:
             response = client.models.generate_content(
                 model=model_name,
@@ -139,14 +142,21 @@ def _call_gemini(
                     response_schema=GeminiHintOutput,
                 ),
             )
+            elapsed = time.perf_counter() - start
             if not response.text:
                 raise ValueError("Gemini returned an empty response.")
-            return GeminiHintOutput.model_validate_json(response.text)
+            parsed = GeminiHintOutput.model_validate_json(response.text)
+            print(f"[Gemini] {model_name} succeeded in {elapsed:.2f}s")
+            return parsed
 
         except Exception as e:
+            elapsed = time.perf_counter() - start
             error_msg = str(e)
-            print(f"Warning: Model {model_name} failed. Reason: {error_msg}")
-            if any(code in error_msg for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED")):
+            print(f"[Gemini] {model_name} failed in {elapsed:.2f}s: {error_msg}")
+            if any(
+                code in error_msg
+                for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "504", "DEADLINE_EXCEEDED")
+            ):
                 continue
             raise HTTPException(
                 status_code=500,
