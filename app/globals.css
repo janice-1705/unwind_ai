@@ -24,3 +24,14 @@ body {
   color: var(--foreground);
   font-family: Arial, Helvetica, sans-serif;
 }
+
+/* Unwind AI — Monaco line annotations for Round 2+ hints */
+.unwind-highlight-line {
+  background-color: rgba(123, 184, 153, 0.22);
+}
+
+.unwind-highlight-gutter {
+  border-left: 4px solid #7BB899;
+  margin-left: 3px;
+}
+
