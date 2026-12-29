@@ -1,19 +1,23 @@
+from contextlib import asynccontextmanager
 import os
+import re
 import time
-from typing import Dict, List
+from typing import Dict, List, Optional, Set
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from google import genai
 from google.genai import types
 
-# Support running uvicorn either from inside backend/ or from the project root
+# Support running uvicorn from inside backend/ (recommended so rag.ingest imports resolve)
 try:
     from schemas import GeminiHintOutput, HintRequest, HintResponse
     from verifier import FALLBACK_MESSAGE, verify_hint
+    from rag.retriever import DocRetriever, RetrievedChunk
 except ImportError:
     from backend.schemas import GeminiHintOutput, HintRequest, HintResponse
     from backend.verifier import FALLBACK_MESSAGE, verify_hint
+    from backend.rag.retriever import DocRetriever, RetrievedChunk
 
 # Load environment variables from backend/.env
 load_dotenv()
@@ -24,7 +28,31 @@ if not api_key:
 
 client = genai.Client(api_key=api_key)
 
-app = FastAPI(title="Unwind AI Backend")
+# --- Step 5 RAG Configuration ---
+RAG_TOP_K = 3
+# Calibrated on our 10-query test set; watch terminal [RAG] logs for combined queries.
+RAG_MIN_SCORE = 0.70
+
+retriever: Optional[DocRetriever] = None
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global retriever
+    if api_key:
+        try:
+            retriever = DocRetriever(ai_client=client)
+            print("[RAG] Qdrant retriever ready.")
+        except Exception as e:
+            print(f"[RAG] WARNING: Retriever failed to load ({e}). Using empty fallback.")
+            retriever = None
+    yield
+    if retriever is not None:
+        retriever.close()
+        retriever = None
+
+
+app = FastAPI(title="Unwind AI Backend", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -70,6 +98,11 @@ STRICT ANTI-LEAK RULES (violating any rule rejects your output):
 4. Any inline backticked expression longer than a single identifier MUST appear verbatim in the student's code. Single variable/built-in names like `i` or `enumerate` are fine.
 5. Keep the 'solution' field strictly empty ("").
 6. Match the exact 'hint_type' requested in the prompt.
+
+GROUNDING & CITATION RULES:
+7. Use <reference_docs> as your source of truth for Python 3.14 API details. Put exact CITATION_ID strings (no brackets) ONLY in the 'citations' array—never write citation IDs inside 'message'.
+8. If <reference_docs> says NONE, keep 'citations' strictly empty ([]), stick to logic/tracing/debugging probes, and do NOT invent or guess unfamiliar API names.
+9. Do NOT copy code examples or method calls from <reference_docs> into 'message'.
 """
 
 REVEAL_SYSTEM_INSTRUCTION = """
@@ -78,6 +111,7 @@ You are Unwind AI. The student completed at least 3 rounds of guided hints and e
 2. Put a brief plain-English explanation of the bug and why the fix works in 'message'.
 3. Put the complete corrected Python code in 'solution'.
 4. List the 1-based line numbers from the original student code that changed in 'highlighted_lines'.
+5. If <reference_docs> contains relevant passages you relied on, copy their exact CITATION_ID strings (no brackets) into 'citations'. If <reference_docs> says NONE, keep 'citations' as [] and solve accurately using standard Python 3.14.
 """
 
 
@@ -122,6 +156,91 @@ def _sanitize_lines(lines: List[int], code: str, allow_highlights: bool) -> List
         return []
     total_lines = len(code.splitlines())
     return list(dict.fromkeys(ln for ln in lines if 1 <= ln <= total_lines))
+
+
+def _clean_citations(citations: List[str], allowed_citations: Set[str]) -> List[str]:
+    """Trims, deduplicates, and guarantees only allowlisted citations leave the API."""
+    return list(
+        dict.fromkeys(c.strip() for c in (citations or []) if c.strip() in allowed_citations)
+    )
+
+
+def _extract_code_window(
+    code: str,
+    cursor_line: Optional[int],
+    error_output: str,
+    radius: int = 5,
+) -> str:
+    """Returns a small window of code around cursor_line or the last traceback line."""
+    lines = code.splitlines()
+    if not lines:
+        return ""
+
+    target_line = cursor_line
+    if target_line is None and error_output:
+        matches = re.findall(r"\bline\s+(\d+)\b", error_output, re.IGNORECASE)
+        if matches:
+            target_line = int(matches[-1])
+
+    if target_line is not None and 1 <= target_line <= len(lines):
+        start = max(0, target_line - 1 - radius)
+        end = min(len(lines), target_line + radius)
+        return "\n".join(lines[start:end])
+
+    return "\n".join(lines[:10])
+
+
+def _build_retrieval_query(request: HintRequest) -> str:
+    """Combines question + error + local code window so vague prompts keep context."""
+    parts: List[str] = []
+    if request.user_prompt.strip():
+        parts.append(request.user_prompt.strip())
+    if request.error_output.strip():
+        parts.append(request.error_output.strip())
+
+    code_window = _extract_code_window(
+        request.code, request.cursor_line, request.error_output
+    )
+    if code_window.strip():
+        parts.append(code_window.strip())
+
+    return "\n".join(parts)
+
+
+def _retrieve_docs(request: HintRequest) -> List[RetrievedChunk]:
+    """Queries Qdrant safely; returns [] on unavailable retriever, error, or low scores."""
+    if retriever is None:
+        print("[RAG] Skipped (retriever unavailable).")
+        return []
+
+    query = _build_retrieval_query(request)
+    if not query:
+        return []
+
+    try:
+        # Fetch raw top-k scores so we can observe & tune RAG_MIN_SCORE from terminal logs.
+        raw_hits = retriever.retrieve(query, top_k=RAG_TOP_K, min_score=0.0)
+        passed = [h for h in raw_hits if h.score >= RAG_MIN_SCORE]
+        raw_summary = [f"{h.citation}={h.score:.3f}" for h in raw_hits]
+        print(f"[RAG] raw={raw_summary} | kept={len(passed)} (min_score={RAG_MIN_SCORE})")
+        return passed
+    except Exception as e:
+        print(f"[RAG] Retrieval error (falling back to NONE): {e}")
+        return []
+
+
+def _format_docs_block(hits: List[RetrievedChunk]) -> str:
+    if not hits:
+        return (
+            "<reference_docs>\n"
+            "NONE (No local Python 3.14 documentation passages met the similarity threshold.)\n"
+            "</reference_docs>"
+        )
+    sections = [
+        f"CITATION_ID: {h.citation}\n{h.text}"
+        for h in hits
+    ]
+    return "<reference_docs>\n" + "\n\n---\n\n".join(sections) + "\n</reference_docs>"
 
 
 def _call_gemini(
@@ -169,8 +288,8 @@ def _call_gemini(
     )
 
 
-def _build_base_prompt(request: HintRequest) -> str:
-    """Wraps untrusted student inputs in XML tags to separate data from instructions."""
+def _build_base_prompt(request: HintRequest, docs_block: str) -> str:
+    """Wraps untrusted student inputs and retrieved docs in XML tags."""
     error_block = request.error_output.strip() or "None provided"
     return f"""<student_code_with_line_numbers>
 {_number_lines(request.code)}
@@ -182,12 +301,14 @@ def _build_base_prompt(request: HintRequest) -> str:
 
 <student_question>
 {request.user_prompt}
-</student_question>"""
+</student_question>
+
+{docs_block}"""
 
 
 @app.get("/")
 def read_root():
-    return {"status": "Unwind AI Backend is active"}
+    return {"status": "Unwind AI Backend is active", "rag_ready": retriever is not None}
 
 
 @app.delete("/session/{session_id}")
@@ -206,7 +327,9 @@ def generate_hint(request: HintRequest):
         )
 
     current_rounds = session_rounds.get(request.session_id, 0)
-    base_prompt = _build_base_prompt(request)
+    hits = _retrieve_docs(request)
+    allowed_citations: Set[str] = {h.citation for h in hits}
+    base_prompt = _build_base_prompt(request, _format_docs_block(hits))
 
     # --- BRANCH A: Unlocked Solution Reveal ---
     if request.mode == "reveal_solution":
@@ -221,9 +344,14 @@ def generate_hint(request: HintRequest):
         for attempt in range(2):
             candidate = _call_gemini(prompt, REVEAL_SYSTEM_INSTRUCTION, SOLUTION_MODELS)
             is_valid, reason = verify_hint(
-                candidate, request.code, mode="reveal_solution", solution_unlocked=True
+                candidate,
+                request.code,
+                mode="reveal_solution",
+                solution_unlocked=True,
+                allowed_citations=allowed_citations,
             )
             if is_valid:
+                clean_cits = _clean_citations(candidate.citations, allowed_citations)
                 return HintResponse(
                     hint_type=candidate.hint_type,
                     message=candidate.message,
@@ -233,7 +361,35 @@ def generate_hint(request: HintRequest):
                     rounds_remaining_before_unlock=0,
                     solution_unlocked=True,
                     fallback_used=False,
+                    citations=clean_cits,
+                    rag_grounded=bool(clean_cits),
                 )
+
+            # On final attempt, if only Rule 6 (citation) failed, strip bad citations rather than 502ing.
+            if attempt == 1 and reason.startswith("Rule 6"):
+                core_valid, _ = verify_hint(
+                    candidate,
+                    request.code,
+                    mode="reveal_solution",
+                    solution_unlocked=True,
+                    allowed_citations=None,
+                )
+                if core_valid:
+                    print(f"[RAG] Stripped invalid citations on reveal attempt 2: {reason}")
+                    clean_cits = _clean_citations(candidate.citations, allowed_citations)
+                    return HintResponse(
+                        hint_type=candidate.hint_type,
+                        message=candidate.message,
+                        highlighted_lines=_sanitize_lines(candidate.highlighted_lines, request.code, True),
+                        solution=candidate.solution,
+                        round_number=current_rounds,
+                        rounds_remaining_before_unlock=0,
+                        solution_unlocked=True,
+                        fallback_used=False,
+                        citations=clean_cits,
+                        rag_grounded=bool(clean_cits),
+                    )
+
             print(f"Reveal verifier rejected attempt {attempt + 1}: {reason}")
             prompt = f"{prompt}\n\nCORRECTION: Previous output rejected because: {reason}"
 
@@ -253,9 +409,14 @@ def generate_hint(request: HintRequest):
         for attempt in range(2):
             candidate = _call_gemini(prompt, HINT_SYSTEM_INSTRUCTION, FAST_MODELS)
             is_valid, reason = verify_hint(
-                candidate, request.code, mode="explain", solution_unlocked=False
+                candidate,
+                request.code,
+                mode="explain",
+                solution_unlocked=False,
+                allowed_citations=allowed_citations,
             )
             if is_valid:
+                clean_cits = _clean_citations(candidate.citations, allowed_citations)
                 return HintResponse(
                     hint_type=candidate.hint_type,
                     message=candidate.message,
@@ -265,6 +426,8 @@ def generate_hint(request: HintRequest):
                     rounds_remaining_before_unlock=max(0, SOLUTION_UNLOCK_ROUND - current_rounds),
                     solution_unlocked=current_rounds >= SOLUTION_UNLOCK_ROUND,
                     fallback_used=False,
+                    citations=clean_cits,
+                    rag_grounded=bool(clean_cits),
                 )
             print(f"Explain verifier rejected attempt {attempt + 1}: {reason}")
             prompt = f"{prompt}\n\nIMPORTANT CORRECTION: Rejected because: {reason}. Regenerate without violating it."
@@ -278,6 +441,8 @@ def generate_hint(request: HintRequest):
             rounds_remaining_before_unlock=max(0, SOLUTION_UNLOCK_ROUND - current_rounds),
             solution_unlocked=current_rounds >= SOLUTION_UNLOCK_ROUND,
             fallback_used=True,
+            citations=[],
+            rag_grounded=False,
         )
 
     # --- BRANCH C: Progressive 3-Level Hint Ladder ---
@@ -288,14 +453,18 @@ def generate_hint(request: HintRequest):
     for attempt in range(2):
         candidate = _call_gemini(prompt, HINT_SYSTEM_INSTRUCTION, FAST_MODELS)
         is_valid, reason = verify_hint(
-            candidate, request.code, mode="hint", solution_unlocked=False
+            candidate,
+            request.code,
+            mode="hint",
+            solution_unlocked=False,
+            allowed_citations=allowed_citations,
         )
-        # Keep routing policy in main.py so verifier.py stays purely anti-leak
         if is_valid and candidate.hint_type != expected_type:
             is_valid = False
             reason = f"Expected hint_type='{expected_type}', got '{candidate.hint_type}'."
 
         if is_valid:
+            clean_cits = _clean_citations(candidate.citations, allowed_citations)
             session_rounds[request.session_id] = next_round
             return HintResponse(
                 hint_type=candidate.hint_type,
@@ -310,6 +479,8 @@ def generate_hint(request: HintRequest):
                 rounds_remaining_before_unlock=max(0, SOLUTION_UNLOCK_ROUND - next_round),
                 solution_unlocked=next_round >= SOLUTION_UNLOCK_ROUND,
                 fallback_used=False,
+                citations=clean_cits,
+                rag_grounded=bool(clean_cits),
             )
 
         print(f"Hint verifier rejected attempt {attempt + 1} (round {next_round}): {reason}")
@@ -319,7 +490,6 @@ def generate_hint(request: HintRequest):
             f"Regenerate with hint_type='{expected_type}' without violating that rule."
         )
 
-    # Both LLM attempts failed verification — advance round safely and return deterministic probe
     print(f"Returning safe fallback for round {next_round}.")
     session_rounds[request.session_id] = next_round
     return HintResponse(
@@ -331,4 +501,6 @@ def generate_hint(request: HintRequest):
         rounds_remaining_before_unlock=max(0, SOLUTION_UNLOCK_ROUND - next_round),
         solution_unlocked=next_round >= SOLUTION_UNLOCK_ROUND,
         fallback_used=True,
+        citations=[],
+        rag_grounded=False,
     )

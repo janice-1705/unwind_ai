@@ -1,6 +1,6 @@
 import ast
 import re
-from typing import Any, Tuple
+from typing import Any, Optional, Set, Tuple
 
 # Safe generic probe returned if Gemini fails verification twice
 FALLBACK_MESSAGE = (
@@ -16,7 +16,6 @@ MUTATING_METHODS = (
 ALLOWED_HINT_TYPES = {"socratic_probe", "line_annotation", "pseudocode_scaffold"}
 
 # Valid Python constructs that indicate runnable code rather than plain-English pseudo-code.
-# Intentionally excludes bare expressions like single variable names or constants.
 BLOCKED_AST_NODES = (
     ast.Assign,
     ast.AugAssign,
@@ -84,11 +83,48 @@ def _is_runnable_python_line(line: str) -> bool:
         for node in ast.walk(tree):
             if isinstance(node, BLOCKED_AST_NODES):
                 return True
-            # Block standalone calls like `print(result)` or `nums.sort()` on their own line
             if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
                 return True
 
     return False
+
+
+def _verify_citations(
+    hint: Any,
+    allowed_citations: Optional[Set[str]],
+) -> Tuple[bool, str]:
+    """
+    Rule 6: Citation allowlist check.
+    - allowed_citations is None: RAG not run; skip check (keeps Step 3 tests working).
+    - allowed_citations is set(): RAG returned no docs; citations must be empty.
+    - allowed_citations is non-empty: every returned citation must be in the set.
+    """
+    if allowed_citations is None:
+        return True, ""
+
+    raw_citations = getattr(hint, "citations", None)
+    if raw_citations is None:
+        raw_citations = []
+    if not isinstance(raw_citations, list):
+        return False, "Rule 6 violated: 'citations' must be a list of strings."
+
+    for item in raw_citations:
+        if not isinstance(item, str):
+            return False, "Rule 6 violated: Every citation must be a string."
+        clean_cit = item.strip()
+        if not allowed_citations:
+            return (
+                False,
+                "Rule 6 violated: No docs were retrieved, so 'citations' must be empty ([]).",
+            )
+        if clean_cit not in allowed_citations:
+            return (
+                False,
+                f"Rule 6 violated: Citation '{clean_cit}' is not in the retrieved allowlist: "
+                f"{sorted(allowed_citations)}.",
+            )
+
+    return True, ""
 
 
 def verify_hint(
@@ -96,10 +132,11 @@ def verify_hint(
     student_code: str,
     mode: str = "hint",
     solution_unlocked: bool = False,
+    allowed_citations: Optional[Set[str]] = None,
 ) -> Tuple[bool, str]:
     """
-    Validates a Gemini output against mode authorization and 5 deterministic anti-leak rules.
-    Returns (is_valid, failure_reason).
+    Validates a Gemini output against mode authorization, 5 deterministic anti-leak rules,
+    and Rule 6 citation allowlist verification. Returns (is_valid, failure_reason).
     """
     # Rule 0: Server-owned mode check — LLM output can never unlock its own bypass
     if mode == "reveal_solution":
@@ -109,7 +146,7 @@ def verify_hint(
             return False, "Rule 0 violated: Expected hint_type='solution' in reveal_solution mode."
         if not (hint.solution or "").strip():
             return False, "Rule 0 violated: Solution field cannot be empty in reveal_solution mode."
-        return True, ""
+        return _verify_citations(hint, allowed_citations)
 
     # Rule 1: Structural polarity — non-solution modes must match allowed types and keep solution empty
     if mode == "hint" and hint.hint_type not in ALLOWED_HINT_TYPES:
@@ -134,19 +171,13 @@ def verify_hint(
         if not clean_snip:
             continue
 
-        # Rule 3a: Block assignment operators (=, +=, -=) while allowing ==, !=, <=, >=
         if re.search(r"(?<![=!<>])=(?!=)", clean_snip):
             return False, f"Rule 3 violated: Assignment operator found in `{clean_snip}`."
-
-        # Rule 3b: Block control-flow or definition statements
         if re.search(r"\b(return|def|class|break|continue|pass|import|from)\b", clean_snip):
             return False, f"Rule 3 violated: Statement keyword found in `{clean_snip}`."
-
-        # Rule 3c: Block in-place mutating method calls like .append(...) or .pop()
         if MUTATING_METHOD_RE.search(clean_snip):
             return False, f"Rule 3 violated: Mutating method call found in `{clean_snip}`."
 
-        # Rule 4: Locality check — non-trivial expressions must exist in student's code
         is_single_identifier = bool(re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", clean_snip))
         if not is_single_identifier:
             normalized_snip = re.sub(r"\s+", "", clean_snip)
@@ -156,8 +187,7 @@ def verify_hint(
                     f"Rule 4 violated: `{clean_snip}` is not present in the student's code.",
                 )
 
-    # Rule 5: Unbackticked plain-text guard (catches leaked Python outside backticks)
-    # Replace already-checked backticked spans with CODE_REF so mixed leaks like `nums`.append(x) still get caught.
+    # Rule 5: Unbackticked plain-text guard
     plain_text = re.sub(r"`[^`]+`", "CODE_REF", message)
 
     if UNBACKTICKED_ASSIGN_RE.search(plain_text):
@@ -171,4 +201,5 @@ def verify_hint(
         if _is_runnable_python_line(raw_line):
             return False, f"Rule 5 violated: Runnable Python line detected: {raw_line.strip()}"
 
-    return True, ""
+    # Rule 6: Verify any claimed citations actually came from Qdrant for this request
+    return _verify_citations(hint, allowed_citations)

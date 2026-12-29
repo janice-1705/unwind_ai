@@ -26,6 +26,13 @@ class HintRequest(BaseModel):
         description="Single box: what went wrong, or what the user wants help with.",
     )
     mode: RequestMode = "hint"
+    # Optional 1-based cursor line from Monaco; used to slice a local window for RAG.
+    # ge=1 is safe here because HintRequest is FastAPI input only, not sent to Gemini.
+    cursor_line: int | None = Field(
+        default=None,
+        ge=1,
+        description="1-based cursor line in Monaco, if available.",
+    )
     # Intentionally NO rounds_completed or solution_unlocked here — server-side only.
 
 
@@ -42,11 +49,21 @@ class GeminiHintOutput(BaseModel):
         default="",
         description="Empty string unless mode is reveal_solution after 3 completed rounds.",
     )
+    # Flat list[str] with no min/max so it stays safe for Gemini structured outputs.
+    citations: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Exact CITATION_ID strings from <reference_docs> used to ground this response "
+            "(no brackets). Return [] if <reference_docs> is NONE."
+        ),
+    )
 
 
 class HintResponse(GeminiHintOutput):
-    """Returned to Next.js: Gemini output plus server-owned state fields."""
+    """Returned to Next.js: Gemini output (including citations) plus server-owned state fields."""
     round_number: int
     rounds_remaining_before_unlock: int
     solution_unlocked: bool
     fallback_used: bool = False  # Logged later in Step 7/8 evaluation
+    # Server-owned: True only when at least one verified citation is present.
+    rag_grounded: bool = False
