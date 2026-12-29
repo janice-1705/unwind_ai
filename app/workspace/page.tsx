@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState } from 'react';
 import Editor, { type OnMount } from '@monaco-editor/react';
 import {
+  BookOpen,
   CheckCircle2,
   Code2,
   Eye,
@@ -31,6 +32,8 @@ interface HintResponse {
   message: string;
   highlighted_lines: number[];
   solution: string;
+  citations: string[];
+  rag_grounded: boolean;
   round_number: number;
   rounds_remaining_before_unlock: number;
   solution_unlocked: boolean;
@@ -210,6 +213,10 @@ export default function Workspace() {
     setError(null);
 
     try {
+      // 1-based cursor line from Monaco; stays populated even after focusing the textarea.
+      // Falls back to null if the editor model isn't ready yet (FastAPI handles null cleanly).
+      const cursorLine = editorRef.current?.getPosition()?.lineNumber ?? null;
+
       const res = await fetch(`${API_BASE}/hint`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -219,6 +226,7 @@ export default function Workspace() {
           error_output: errorOutput,
           user_prompt: promptText,
           mode,
+          cursor_line: cursorLine,
         }),
       });
 
@@ -538,6 +546,30 @@ export default function Workspace() {
                     Focus area: Line(s) {item.highlighted_lines.join(', ')}
                   </p>
                 )}
+
+                {item.rag_grounded && item.citations.length > 0 ? (
+                  <div className="mt-2.5 pt-2.5 border-t border-slate-700/60">
+                    <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
+                      <BookOpen size={11} className="text-[#7BB899]" />
+                      <span>Python 3.14 Docs</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {item.citations.map((cit) => (
+                        <span
+                          key={cit}
+                          className="text-[11px] font-mono px-2 py-0.5 rounded-md bg-[#10202D] text-[#A8DEC2] border border-[#7BB899]/30"
+                        >
+                          {cit}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ) : !item.fallback_used ? (
+                  <p className="mt-2.5 pt-2 border-t border-slate-700/60 text-[11px] text-slate-400 italic">
+                    General Python guidance (no matching local 3.14 doc)
+                  </p>
+                ) : null}
+                
               </div>
             ))}
             <div ref={threadEndRef} />
